@@ -1,149 +1,146 @@
 # 张正友标定实践
 
+> **读前放松一下**：前面说了半天内参 $K$ 和畸变 $[k_1, k_2, p_1, p_2, k_3]$，那这些数字到底从哪来？总不能拿游标卡尺拆开镜头量吧！这一节教你用最省钱、最经典的方法——**打印一张黑白棋盘格，拍十几张照片，让 OpenCV 自动帮你把所有参数全算出来！**
+
 ## 学完这一节，你应该能够
 
-1. 直观理解张正友棋盘格标定法（Zhang's Method）的核心思想：为什么拍几张平面棋盘格就能算出 3D 内参。
-2. 了解单应性矩阵（Homography）和重投影误差（Reprojection Error）在标定中的作用。
-3. 使用 OpenCV 编写完整的棋盘格标定脚本，输出内参 $K$、畸变系数与重投影误差。
-4. 掌握拍摄高质量标定图的实用技巧，并能诊断标定结果是否可靠。
-5. 了解在微型视触觉传感器近距离微距场景下做标定的特殊注意点。
+1. 用大白话说清楚**张正友标定法**到底在干嘛：为什么拿张平面的黑白格子晃一晃就能测出相机参数。
+2. 照着拍出高质量的标定照片（避开新手 90% 的翻车坑）。
+3. 跑通一份完整的 OpenCV 标定代码，看懂输出里的“重投影误差”怎么判断准不准。
+4. 知道给**微型视触觉摄像头**做微距标定时，和平时拍大棋盘格有什么不一样。
 
-## 1. 为什么大家都在用张正友标定法？
+---
 
-在张正友（Zhengyou Zhang, 2000）之前，相机标定通常需要高精度加工的三维标定块（造价昂贵），或者依赖复杂的自标定（精度不稳定）。张正友提出了一种折中且极其好用的方法：
+## 1. 一句话听懂张正友标定法
 
-> 只需打印一张**平面棋盘格**，从**多个不同角度和位置**拍摄 10～20 张照片，就能同时求出相机的内参矩阵 $K$、畸变系数以及每张照片对应的外参 $(R_i, t_i)$。
+在 2000 年之前，想测出相机参数，得花大价钱定制高精度三维金属标定块。张正友博士想出了一个绝妙的偷懒办法：
 
-### 核心直觉（不陷进繁琐推导）
+> **不需要昂贵的 3D 块！只要拿一张普通的平面黑白棋盘格，在相机前面歪着头、换着角度拍 15~20 张照片就行。**
 
-1. **令棋盘格平面为 $Z_w = 0$**：棋盘格上每个内角点的世界坐标 $(X_w, Y_w, 0)$ 都是精确已知的（由格子物理边长决定）。
-2. **平面到平面的单应性 $H$**：当 $Z_w = 0$ 时，投影方程退化为 $3\times 3$ 的单应性变换：
-   $$\lambda \begin{bmatrix} u \\ v \\ 1 \end{bmatrix} = K \begin{bmatrix} r_1 & r_2 & t \end{bmatrix} \begin{bmatrix} X_w \\ Y_w \\ 1 \end{bmatrix} = H \begin{bmatrix} X_w \\ Y_w \\ 1 \end{bmatrix}.$$
-3. **利用旋转矩阵的正交约束解 $K$**：因为 $r_1, r_2$ 是正交单位向量（$r_1^\mathsf{T} r_2 = 0$ 且 $\|r_1\| = \|r_2\|$），每拍一张不同姿态的棋盘格，就能提供 **2 个关于内参 $K$ 的约束方程**。理论上 3 张以上不同姿态就能算出线性初值。
-4. **非线性优化（含畸变）**：把线性初值代入，同时放开畸变参数 $(k_1, k_2, p_1, p_2, k_3)$，用 Levenberg-Marquardt 算法最小化所有角点的**重投影误差**：
-   $$\min_{K, \text{dist}, \{R_i, t_i\}} \sum_{i=1}^{N} \sum_{j=1}^{M} \left\| p_{ij} - \hat{p}(K, \text{dist}, R_i, t_i, P_j) \right\|^2,$$
-   其中 $p_{ij}$ 是图像检测到的角点像素，$\hat{p}$ 是用当前参数重新投影回去的预测像素。
+**为什么这招能行？** 原理其实特别像“猜谜语”：
+1. 棋盘格每个黑白交点之间的**真实物理距离**你是知道的（比如每个格子严格是 `15 mm × 15 mm`）。
+2. OpenCV 在你拍的 20 张照片里，自动找到所有黑白交点的**像素位置**。
+3. 然后程序开始不断微调猜测的相机参数（$f_x, f_y, c_x, c_y$ 和畸变 $k_1, k_2 \dots$）：如果用这组参数把 3D 格子重新投影回照片，**算出来的点刚好和照片里找到的点完全重合**，那就说明猜对了！
 
-## 2. 完整 OpenCV 标定代码
+这个“算出来的点”和“照片里实际找到的点”之间的平均像素差距，就叫**重投影误差（Reprojection Error）**——它就是判断你这次标定准不准的“考试分数”！
 
-安装依赖：`pip install opencv-python numpy`。把拍摄的棋盘格照片放到 `calib_images/` 目录中即可运行。
+---
 
-> **注意**：`BOARD_SIZE = (cols, rows)` 填的是**内部角点数量**，不是黑白格子数！例如 10×7 个格子的棋盘，内角点是 `(9, 6)`。建议用非对称行列数（如 9×6），避免旋转 $90^\circ$ 产生歧义。
+## 2. 拍照比写代码更重要！新手避坑 5 条铁律
+
+80% 的人标定不准，不是代码写错了，而是**棋盘格照片没拍好**：
+
+1. **一定要歪着拍，别永远正对着镜头！**
+   - 如果 20 张照片里棋盘格永远平平地正对相机，程序分不清“到底是焦距长了，还是棋盘格拿远了”。要让棋盘格**向左歪、向右歪、抬头、低头各 $20^\circ \sim 45^\circ$**。
+2. **四个角落一定要照顾到！**
+   - 上节说过，畸变全在四个角。如果你每张照片都把棋盘格放在画面正中间，边缘畸变根本测不准。
+3. **棋盘格必须贴在硬板子上，不能卷边！**
+   - 直接拿张 A4 打印纸晃，纸稍微一弯，程序就会以为是镜头弯了，算出一堆假畸变。贴在亚克力板、硬纸板或平板玻璃上；微距场景直接买块几十块钱的**玻璃/陶瓷微距标定板**。
+4. **拍完后，千万别再拧对焦环！**
+   - 一拧对焦环，焦距变了，刚才白标定了。
+5. **格子数别选正方形的**（比如选 `9×6` 个内角点，别选 `7×7`），避免棋盘转了 90 度程序分不清上下左右。
+
+---
+
+## 3. 直接能跑的 OpenCV 标定代码
+
+先装好库：`pip install opencv-python numpy`。把拍好的 15~20 张照片放进 `calib_images/` 文件夹里，直接运行：
+
+> **最常见的小坑**：代码里的 `BOARD_SIZE` 填的是**黑白格子中间的交点数（内角点）**，不是格子数！比如数出来有 `10 列 × 7 行` 个方块，中间交点就是 `(9, 6)`。
 
 ```python
 import glob
 import cv2
 import numpy as np
 
-# 1. 棋盘格配置（按你的实际标定板修改）
-BOARD_SIZE = (9, 6)       # (列内角点数, 行内角点数)
-SQUARE_SIZE_MM = 15.0     # 单个方格物理边长 (mm)；微距场景可用 1~3 mm
-IMAGE_GLOB = "calib_images/*.jpg"
+# ===== 1. 改成你自己的棋盘格尺寸 =====
+BOARD_SIZE = (9, 6)       # (列内角点数, 行内角点数) = (列格子数-1, 行格子数-1)
+SQUARE_SIZE_MM = 15.0     # 每个小方格的真实边长 (mm)；微距标定板常为 1~3 mm
+IMAGE_FOLDER = "calib_images/*.jpg"
 
-# 构造棋盘格在世界坐标系 (Z_w = 0) 下的 3D 坐标
+# 生成棋盘格在现实世界里的 3D 坐标 (都在 Z=0 平面上)
 objp = np.zeros((BOARD_SIZE[0] * BOARD_SIZE[1], 3), np.float32)
 objp[:, :2] = np.mgrid[0:BOARD_SIZE[0], 0:BOARD_SIZE[1]].T.reshape(-1, 2)
 objp *= SQUARE_SIZE_MM
 
-obj_points = []  # 3D 世界坐标点集合
-img_points = []  # 2D 图像角点集合
+world_points = []  # 存所有照片的 3D 真实坐标
+pixel_points = []  # 存所有照片找到的 2D 像素坐标
 img_size = None
 
+# 亚像素精细查找的停止条件
 criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3)
 
-for path in sorted(glob.glob(IMAGE_GLOB)):
+for path in sorted(glob.glob(IMAGE_FOLDER)):
     img = cv2.imread(path)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    img_size = gray.shape[::-1]  # (width, height)
+    img_size = gray.shape[::-1]  # (宽, 高)
 
-    # 检测棋盘格角点
-    ret, corners = cv2.findChessboardCorners(gray, BOARD_SIZE, None)
-    if ret:
-        # 亚像素级角点细化（显著提高标定精度）
-        corners_sub = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
-        obj_points.append(objp)
-        img_points.append(corners_sub)
+    # 第一步：先粗找黑白交点
+    found, corners = cv2.findChessboardCorners(gray, BOARD_SIZE, None)
+    if found:
+        # 第二步：放大局部把交点精确定位到 0.05 像素级别
+        corners_fine = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+        world_points.append(objp)
+        pixel_points.append(corners_fine)
     else:
-        print(f"未检测到角点，跳过: {path}")
+        print(f"这张没认出棋盘格，跳过: {path}")
 
-assert len(obj_points) >= 10, "有效标定图太少，建议至少 15~20 张不同姿态的照片"
+print(f"成功识别 {len(world_points)} 张标定图，开始计算...")
 
-# 2. 执行张正友标定
+# ===== 2. 一行代码完成张正友标定 =====
 rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-    obj_points, img_points, img_size, None, None
+    world_points, pixel_points, img_size, None, None
 )
 
-print(f"有效图片数: {len(obj_points)}")
-print(f"总体 RMS 重投影误差: {rms:.4f} pixel")
-print("内参矩阵 K:\n", np.round(K, 3))
-print("畸变系数 [k1, k2, p1, p2, k3]:\n", np.round(dist.ravel(), 5))
+print(f"\n总体 RMS 重投影误差: {rms:.3f} 像素（小于 0.5 像素通常算不错）")
+print("算出的内参矩阵 K:\n", np.round(K, 2))
+print("算出的畸变系数 [k1, k2, p1, p2, k3]:\n", np.round(dist.ravel(), 4))
 
-# 3. 检查每张图的平均重投影误差，便于剔除异常图片
-for i, (rvec, tvec) in enumerate(zip(rvecs, tvecs)):
-    proj, _ = cv2.projectPoints(obj_points[i], rvec, tvec, K, dist)
-    err = np.linalg.norm(img_points[i] - proj, axis=2).mean()
-    print(f"  图 {i:02d} 平均重投影误差: {err:.4f} px")
-
-# 4. 保存结果供后续去畸变或仿真换算使用
-np.savez("camera_calib.npz", K=K, dist=dist, img_size=img_size, rms=rms)
+# ===== 3. 把结果存下来，以后随时用 =====
+np.savez("my_camera_calib.npz", K=K, dist=dist, img_size=img_size)
 ```
 
-### 去畸变验证代码
+### 顺手检验一下：把弯图拉直看看效果！
 
 ```python
-data = np.load("camera_calib.npz")
-K, dist = data["K"], data["dist"]
-
+data = np.load("my_camera_calib.npz")
 img = cv2.imread("calib_images/01.jpg")
-h, w = img.shape[:2]
-# alpha=0 裁掉全部黑边；alpha=1 保留全部原始像素（带黑边）
-new_K, roi = cv2.getOptimalNewCameraMatrix(K, dist, (w, h), alpha=0.0)
-undistorted = cv2.undistort(img, K, dist, None, new_K)
-cv2.imwrite("undistorted_check.jpg", undistorted)
+# 一行代码去畸变，看看画面边缘原本弯曲的棋盘格是不是变直了
+undistorted = cv2.undistort(img, data["K"], data["dist"])
+cv2.imwrite("check_straight.jpg", undistorted)
 ```
 
-## 3. 拍好标定图的 5 条黄金法则
+---
 
-很多时候标定不准，问题不在代码，而在**拍摄方式**：
+## 4. 怎么看自己的标定结果合不合格？
 
-1. **必须有足够的倾角变化**：如果棋盘格始终正对相机（只做前后左右平移），单应性方程会退化，焦距 $f_x, f_y$ 估计不准。要让标定板向**上下左右各倾斜 $20^\circ\sim 45^\circ$**。
-2. **覆盖图像四个角落**：畸变在边缘最显著。如果所有照片里的棋盘格都只待在画面正中央，畸变系数 $k_1, k_2$ 就会严重过拟合或失真。
-3. **标定板必须绝对平整**：A4 纸打印后直接拿在手里容易弯折，应贴在亚克力板、玻璃或铝板上；微距场景建议买石英玻璃/陶瓷高精度标定板。
-4. **对焦清晰、避免运动模糊**：拍标定图时固定手腕或用支架，确保角点锐利；**拍完后绝不能再拧动对焦环**。
-5. **如何判断标定是否合格**：
-   - 一般工业/桌面相机，RMS 重投影误差应 **$< 0.3\sim 0.5$ 像素**；
-   - 主点 $(c_x, c_y)$ 应大致在 $(W/2, H/2)$ 附近，且 $f_x \approx f_y$；
-   - 去畸变后，画面边缘原本弯曲的直线应明显拉直。
+跑完代码后，按下面 3 条快速体检：
+1. **看误差（RMS）**：一般 `< 0.5` 像素算合格，`< 0.3` 像素算很优秀；如果大于 `1.0` 像素，说明有拍糊的照片，或者镜头视场角太大需要换鱼眼模型。
+2. **看主点 $(c_x, c_y)$**：应该在图片宽/高的一半附近（比如 640×480 的图，应该在 320、240 附近）；如果偏出几百像素，肯定标定翻车了。
+3. **看拉直后的图**：打开 `check_straight.jpg`，肉眼看原本弯曲的边缘直线是不是真的变笔直了。
 
-## 4. 这和视触觉传感器有什么关系？
+---
 
-给视触觉传感器里的微型相机做标定，有三个实际痛点需要提前注意：
+## 5. 给视触觉传感器标定时的两个特殊点
 
-1. **工作距离极短（微距标定）**：传感器内相机对焦在 10～40 mm 处，普通 A4 棋盘格根本放不进去或者完全失焦。必须使用**小尺寸微距标定板**（如方格边长 1 mm 或 2 mm 的陶瓷/玻璃板，或 ChArUco 板）。
-2. **拆开标定 vs. 透过硅胶标定**：
-   - **空气中标定**：拆下硅胶体，直接标定相机+镜头本身的内参 $K$ 和畸变。这适合作为光学仿真（如 Mitsuba）中相机的真实内参输入。
-   - **装上硅胶后的折射影响**：实心透明硅胶折射率约 $n \approx 1.40\sim 1.43$（空气为 $1.0$），光线在空气—硅胶界面会发生折射，等效视场角和焦距都会改变。如果直接用于实物 3D 定位，必须在算法中显式建模折射界面，或在装配后的工作状态下做端到端标定。
-3. **广角/鱼眼镜头切换模型**：如果实测用 `cv2.calibrateCamera` 边缘误差一直降不下来且视场角超过 $120^\circ$，应改用 `cv2.fisheye.calibrate`。
+1. **必须用“微距小标定板”**：视触觉相机对焦在 15~30 mm 处，你拿张 A4 纸放那么近，画面里只能塞进半个格子根本没法拍。去网购一块方格边长 **1 mm 或 2 mm 的高精度玻璃/陶瓷微距标定板**（几十元就能买到）。
+2. **先拆掉硅胶标定相机本身**：
+   - 把硅胶拆下来，在纯空气中标定出镜头和 CMOS 自己的内参 $K$ 和畸变——这组参数最适合直接填进光学仿真软件（如 Mitsuba）里。
+   - 装回实心透明硅胶后，光线穿过硅胶会折射，等效视野会变窄，这在下一章[焦距、视场角与工作距离](../03-镜头光学/module3_1_焦距、视场角与工作距离.md)会专门讲到。
 
-## 5. 自测
+---
 
-1. 一块打印有 8 行 × 11 列黑白方格的棋盘格，`BOARD_SIZE` 应该填多少？
-2. 如果所有标定照片都把棋盘格完全正对相机（平行于像平面），只改变前后距离，标定会出现什么问题？
-3. 为什么标定代码里在 `findChessboardCorners` 之后通常还要调用 `cornerSubPix`？
-4. 如果 `SQUARE_SIZE_MM` 填错了（比如实际 2 mm 填成了 20 mm），会影响标定得到的内参 $K$ 吗？会影响外参 $t$ 吗？
+## 6. 3 道小测试
+
+1. 一块棋盘格有 `8 行 × 11 列` 个黑白小方块，代码里的 `BOARD_SIZE` 应该填什么？
+2. 如果你测格子边长时量错了（实际 `2 mm`，代码里误填成了 `20 mm`），算出来的内参 $K$ 还会准吗？
+3. 拍标定图时，为什么不能把棋盘格一直正对着镜头、只放画面正中央？
 
 <details>
 <summary>点击查看参考答案</summary>
 
-1. `(10, 7)`（列内角点数 = 11 - 1 = 10，行内角点数 = 8 - 1 = 7）。
-2. 缺乏姿态变化导致约束方程退化，无法稳定区分焦距变化与深度变化，内参 $f_x, f_y$ 估计会极不稳定。
-3. `findChessboardCorners` 只给出整像素或粗略角点位置，`cornerSubPix` 利用局部灰度梯度把角点精确定位到亚像素级（如 0.05 像素），能大幅降低重投影误差。
-4. **不会影响内参 $K$ 和畸变系数**（因为它们是无量纲或像素单位，与世界尺度无关）；但**外参平移向量 $t$ 会整体放大 10 倍**（尺度错误）。
+1. 填 `(10, 7)`（列数减 1，行数减 1）。
+2. **内参 $K$ 和畸变依然完全准确**（它们只看像素比例，不依赖真实毫米尺度）；只是算出来的相机到棋盘格的距离（外参 $t$）会整体放大 10 倍。
+3. 一直正对镜头会导致焦距和距离分不清（$f_x, f_y$ 算不准）；只放画面正中央会导致边缘畸变信息缺失（$k_1, k_2$ 算不准）。
 
 </details>
-
-## 参考资料
-
-- Zhang, Z. (2000), *A Flexible New Technique for Camera Calibration*, IEEE TPAMI.
-- [OpenCV Tutorial: Camera Calibration](https://docs.opencv.org/4.x/dc/dbb/tutorial_py_calibration.html) —— 官方 Python 标定完整教程。
-- [Calib.io: Camera Calibration Best Practices](https://calib.io/blogs/knowledge-base/calibration-best-practices) —— 标定板拍摄与精度排查指南。

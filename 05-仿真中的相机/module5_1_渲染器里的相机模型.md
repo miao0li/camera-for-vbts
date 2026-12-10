@@ -1,82 +1,87 @@
 # 渲染器里的相机模型
 
+> **读前放松一下**：做视触觉仿真（比如用 Mitsuba 3 或 Blender）时，我们要在电脑里放一台“虚拟相机”去拍虚拟的硅胶。虚拟相机和真实相机原理完全一样，只是名字换成了代码里的参数。这一节就帮你把渲染器里最容易踩的 3 个坑（`fov_axis`、`near_clip`、坐标系翻转）一次性排干净！
+
 ## 学完这一节，你应该能够
 
-1. 理解基于物理的渲染器（如 Mitsuba 3、Blender Cycles）中虚拟相机的核心组成：`sensor`、`film` 与 `sampler`。
-2. 掌握 Mitsuba 3 的 `perspective` 与 `thinlens` 相机参数（`fov`、`fov_axis`、`principal_point_offset`、`to_world`、`aperture_radius`、`focus_distance`）。
-3. 准确区分 **OpenCV 相机坐标系**与 **Mitsuba / Blender 相机坐标系**的轴向差异，避免画面上下颠倒或左右镜像。
-4. 理解渲染器中 `near_clip` / `far_clip` 以及 `hdrfilm` 线性 Radiance 输出的意义。
-5. 用 Python 代码验证 Mitsuba 风格的相机参数配置与 `look_at` 位姿矩阵构造。
+1. 看懂 Mitsuba 3 虚拟相机里的三大部件：`perspective`/`thinlens`（镜头）、`hdrfilm`（底片）、`sampler`（采样数）。
+2. 分清 `perspective`（全清晰针孔）和 `thinlens`（带真实景深模糊的透镜）什么时候该用哪一个。
+3. 避开视触觉仿真最容易翻车的 3 个坑：**FOV 轴选错、近裁剪面把硅胶切没了、不同软件坐标轴朝向相反**。
+4. 直接套用一份干净的 Mitsuba 3 相机配置模板。
 
-## 1. 渲染器里的相机由哪三部分组成？
+---
 
-在真实相机里，光线经过镜头打在 CMOS 上；在路径追踪渲染器（以 Mitsuba 3 为例）中，光线通常是**从相机像素反向发射到场景中**。一个完整的虚拟相机（Sensor）由三个模块配合工作：
+## 1. 渲染器里的虚拟相机，其实就是“三件套”
 
-| 模块 | 在 Mitsuba 3 中的名称 | 对应真实世界概念 | 常见配置 |
+在物理渲染器（以 Mitsuba 3 为例）里，光线是从相机像素“倒着射出去”找光源的。一台虚拟相机由三个部件组成，刚好对应真实相机的三大块：
+
+| 渲染器模块 | 对应真实相机 | 干什么用的？ |
+| --- | --- | --- |
+| **镜头（`perspective` / `thinlens`）** | 镜头 | 决定视野有多宽（`fov`）、摆在哪朝哪看（`to_world`）、有没有景深模糊 |
+| **底片（`hdrfilm`）** | CMOS 芯片 | 决定照片分辨率（`width × height`），输出**线性物理光强**（不带 Gamma 压缩） |
+| **采样器（`sampler`）** | 曝光收集光子 | 决定每个像素射出多少条光线（`sample_count`，简称 **SPP**）。SPP 越高，画面越干净、渲染越慢 |
+
+### `perspective` vs. `thinlens` 怎么选？
+
+- **`perspective`（理想针孔）**：**默认首选！**不管远近全都清晰，没有畸变，算得最快。适合前期探索硅胶形状、涂层反射率和 LED 颜色分布。
+- **`thinlens`（薄透镜）**：专门用来模拟**微距景深虚化**。多填两个数——光圈半径 `aperture_radius` 和对焦距离 `focus_distance`，就能直观看到圆锥近端和远端会不会同时失焦。
+
+---
+
+## 2. 视触觉仿真最容易踩的 3 个大坑
+
+### 大坑 ①：`fov_axis` 没看清，视野宽窄全错！
+
+在 Mitsuba 3 里，你写 `"fov": 70`，它默认指的是 **水平视场角（`fov_axis = "x"`）**。
+- 如果你从某篇论文或 Blender 里抄来了一个**垂直视场角**或者**对角线视场角**，直接填进去却没改 `fov_axis`，渲染出来的硅胶大小就会完全不对！
+- **好习惯**：永远显式把 `"fov_axis": "x"`（或 `"y"` / `"diagonal"`）写出来，绝不靠猜。
+
+### 大坑 ②：`near_clip`（近裁剪面）太大，把硅胶底面切黑了！
+
+渲染器为了不画太近的杂物，有个“近裁剪面” `near_clip`——离相机比这个距离还近的东西，**直接当透明切掉不渲染！**
+- 普通渲染房间场景时，`near_clip` 设成 `0.1` 米（10 厘米）很正常；
+- 但在视触觉传感器里，硅胶底面离相机可能只有 **`5 毫米`（`0.005` 米）**！如果你忘了改 `near_clip`，整个硅胶底面会被一刀切掉，画面中间直接黑一大块！
+- **好习惯**：场景用米作单位时，把 `near_clip` 设成 `1e-4`（0.1 毫米）。
+
+### 大坑 ③：OpenCV、Blender、Mitsuba 三家坐标轴方向不一样！
+
+三个软件里，相机自己的“右、上、前”方向各定各的：
+
+| 软件 | 相机正前方（看的方向） | 照片上方 | 照片右方 |
 | --- | --- | --- | --- |
-| **投影光学模型** | `perspective` / `thinlens` | 理想针孔镜头 / 带光圈景深的薄透镜 | FOV、主点偏移、光圈半径、对焦距离 |
-| **感光胶片（底片）** | `hdrfilm` | CMOS 芯片分辨率与线性像素响应 | 宽 `width`、高 `height`、像素重建滤波器 `rfilter` |
-| **采样器** | `independent` / `stratified` | 蒙特卡洛光线采样数（控制渲染噪声） | `sample_count`（即 SPP） |
+| **OpenCV** | $+Z$ | $-Y$（$Y$ 向下） | $+X$ |
+| **Blender / OpenGL** | **$-Z$** | $+Y$ | $+X$ |
+| **Mitsuba 3** | $+Z$ | $+Y$ | **$-X$**（$X$ 向左） |
 
-## 2. Mitsuba 3 相机参数详解
+**千万别自己拿脑子硬算旋转矩阵！** 在 Mitsuba 3 里，最不容易出错的摆相机办法是直接用 **`look_at`**，用人话告诉它三件事：
+1. `origin`：相机放在哪？（比如 `[0, 0, -0.02]`，在硅胶底面下方 20 mm）
+2. `target`：镜头盯着哪个点看？（比如 `[0, 0, 0.01]`，往硅胶里面看）
+3. `up`：照片的“正上方”指向世界哪个方向？（比如 `[0, 1, 0]`）
 
-### 2.1 `perspective`（针孔透视相机）
+> **一招验明正身**：在世界坐标的 $+X$ 方向放一颗小红球、$+Y$ 方向放一颗小绿球，渲染一张图看一眼——如果小红球在画面右边、小绿球在画面上边，说明坐标系 100% 没翻反！
 
-这是光学仿真中最常用的无畸变、无限景深相机模型。关键参数如下：
+---
 
-- `fov`（度）与 `fov_axis`：视场角及其参考轴。**特别注意 `fov_axis` 默认值为 `"x"`（水平视场角 HFOV）**，也可设为 `"y"`、`"diagonal"`、`"smaller"` 或 `"larger"`。如果图像不是正方形，设错 `fov_axis` 会导致视野完全对不上！
-- `principal_point_offset_x` / `principal_point_offset_y`：主点相对图像中心的归一化偏移量，用于精确复现真实相机标定出的偏心主点 $(c_x, c_y)$。
-- `near_clip` / `far_clip`：近裁剪面与远裁剪面。**视触觉传感器中物体离相机往往只有几毫米**，如果使用米作单位，`near_clip` 必须设得足够小（如 `1e-4` m），否则靠近镜头的硅胶底面会被直接裁掉！
-- `to_world`：相机坐标系到世界坐标系的 $4\times 4$ 变换矩阵（注意方向与 OpenCV 外参相反！）。
-
-### 2.2 `thinlens`（薄透镜相机：模拟景深）
-
-当需要研究**微距景深模糊**（如第 3.2 节讨论的锥形硅胶近端与远端同时对焦问题）时，可以将相机类型从 `perspective` 切换为 `thinlens`，额外增加两个参数：
-- `aperture_radius`：光圈物理半径 $R_{\text{ap}} = \frac{f}{2N}$；
-- `focus_distance`：对焦平面距离相机光心的距离 $d_{\text{focus}}$。
-
-## 3. 最容易踩的坑：坐标系约定差异
-
-把真实相机的位姿搬进仿真器，90% 的几何对不齐都源于**相机局部坐标轴约定不同**：
-
-| 工具 / 标准 | 相机局部 $X$ 轴 | 相机局部 $Y$ 轴 | 相机局部 $Z$ 轴（光轴） | 手性 |
-| --- | --- | --- | --- | --- |
-| **OpenCV / ROS 光学系** | 向右 | **向下** | **向前**（指向场景） | 右手系 |
-| **Blender / OpenGL** | 向右 | **向上** | **向后**（相机看向 $-Z$） | 右手系 |
-| **Mitsuba 3（`perspective`）** | **向左** | **向上** | **向前**（相机看向 $+Z$） | 左手系（图像向右对应 $-X$） |
-
-> **如何避免自己算晕？**
-> 在 Mitsuba 3 中，尽量直接使用内置的 `ScalarTransform4f.look_at(origin=..., target=..., up=...)` 来指定相机位置 `origin`、观察目标点 `target` 和相机“头顶方向” `up`，并用一个简单的不对称测试物体（例如在世界坐标 $+X$ 放红色球、$+Y$ 放绿色球）渲染一张验证图，一眼确认画面左右和上下方向是否与预期完全一致！
-
-## 4. `hdrfilm` 与线性光强输出
-
-Mitsuba 3 的 `hdrfilm` 默认输出 **32-bit 浮点线性 Radiance**（通常保存为 `.exr` 文件），没有经过 8-bit 截断和 Gamma 压缩：
-- **做定量分析**（如比较不同硅胶涂层反射率、计算 $\Delta I$ 和信噪比、训练 RGB→法线网络）时，**直接在浮点线性空间读取数据**最准确；
-- **保存为 PNG 给人类看**时，再做曝光缩放和 `linear_to_srgb` 映射（或调用 `mi.util.write_bitmap` 自动转为 sRGB）。
-
-## 5. 代码示例：Mitsuba 3 相机字典配置模板
-
-下面的 Python 片段展示了在 Mitsuba 3 中配置一个针对近距离视触觉场景的 `perspective` 相机（单位：米），以及切换到 `thinlens` 模拟景深的方式。
+## 3. 一份直接能抄的 Mitsuba 3 相机配置模板
 
 ```python
-# 需要安装 mitsuba（pip install mitsuba）；也可仅作为配置结构参考
-def build_mitsuba_camera_dict(
+def make_vbts_camera(
     width=640,
     height=480,
     hfov_deg=70.0,
-    origin=(0.0, 0.0, -0.020),   # 相机位于硅胶底面下方 20 mm 处 (单位: m)
-    target=(0.0, 0.0, 0.010),    # 朝向硅胶内部 +Z 方向
-    up=(0.0, 1.0, 0.0),          # 图像上方指向世界 +Y
-    spp=128,
-    use_thinlens=False,
-    aperture_radius_m=0.0005,
-    focus_distance_m=0.025,
+    origin=(0.0, 0.0, -0.020),  # 相机位置 (米)：硅胶底面下方 20 mm
+    target=(0.0, 0.0, 0.010),   # 观察目标 (米)：朝向硅胶内部
+    up=(0.0, 1.0, 0.0),         # 画面上方朝向世界 +Y
+    spp=128,                    # 每像素采样光线数
+    use_thinlens=False,         # True 则开启微距景深模拟
+    aperture_radius_m=0.0005,   # 光圈半径 0.5 mm
+    focus_distance_m=0.025,     # 对焦距离 25 mm
 ):
-    sensor = {
+    cam = {
         "type": "thinlens" if use_thinlens else "perspective",
         "fov": hfov_deg,
-        "fov_axis": "x",
-        "near_clip": 1e-4,       # 0.1 mm，避免微距裁剪
+        "fov_axis": "x",        # 明确指定是水平视场角！
+        "near_clip": 1e-4,      # 0.1 mm，防止把近处的硅胶底面切掉！
         "far_clip": 10.0,
         "to_world": {
             "type": "look_at",
@@ -84,53 +89,33 @@ def build_mitsuba_camera_dict(
             "target": list(target),
             "up": list(up),
         },
-        "sampler": {
-            "type": "independent",
-            "sample_count": spp,
-        },
+        "sampler": {"type": "independent", "sample_count": spp},
         "film": {
-            "type": "hdrfilm",
+            "type": "hdrfilm",  # 输出物理线性浮点图，无 Gamma 失真
             "width": width,
             "height": height,
             "pixel_format": "rgb",
-            "rfilter": {"type": "box"},  # 简单像素盒滤波，也可改用 gaussian
         },
     }
     if use_thinlens:
-        sensor["aperture_radius"] = aperture_radius_m
-        sensor["focus_distance"] = focus_distance_m
-    return sensor
-
-
-if __name__ == "__main__":
-    import pprint
-    pprint.pprint(build_mitsuba_camera_dict(use_thinlens=True))
+        cam["aperture_radius"] = aperture_radius_m
+        cam["focus_distance"] = focus_distance_m
+    return cam
 ```
 
-## 6. 这和视触觉传感器有什么关系？
+---
 
-1. **单位与裁剪面一致性**：CAD 导出 STL/OBJ 网格时常见单位是毫米（mm），而物理渲染器中光学吸收系数 $\sigma_a$ 和散射系数 $\sigma_s$ 通常以 $\text{m}^{-1}$ 或 $\text{mm}^{-1}$ 给出。相机位置 `origin`、`near_clip`、`focus_distance` 必须与网格和介质使用**完全统一的物理单位**。
-2. **介质（Medium）归属**：如果真实相机镜头直接贴合或浸没在透明介质中，需要正确设置相机所在的 `medium`；如果相机与硅胶底面之间存在空气间隙，则相机外部处于空气（真空/默认介质）中，光线先穿过空气—硅胶底面再进入硅胶内部。
-3. **像素滤波器的选择**：`rfilter` 设为 `box` 或 `gaussian` 会影响渲染图像的锐度和抗锯齿效果；在评估接触边缘细节时，应保持不同对比实验的 `rfilter` 和 `spp` 一致。
+## 4. 3 道小测试
 
-## 7. 自测
-
-1. 在 Mitsuba 3 中，一个 $1280\times 720$ 的 `perspective` 相机只设置了 `"fov": 90`，没有写 `fov_axis`，请问这 $90^\circ$ 是水平、垂直还是对角线视场角？
-2. 为什么在微距视触觉仿真（相机距物体仅 10 mm，场景单位为米）中，默认的 `near_clip` 可能导致画面出现一个黑洞或整个硅胶底面消失？
-3. OpenCV 相机外参矩阵 $[R \mid t]$ 变换的是“世界→相机”，还是“相机→世界”？Mitsuba 的 `to_world` 呢？
-4. 如果想在仿真中研究光圈大小对锥形硅胶近端与远端清晰度的影响，应该用 `perspective` 还是 `thinlens`？
+1. 你的硅胶底面离相机只有 `8 mm`（`0.008 m`），渲染出来的图一片黑，把 `near_clip` 从 `0.02` 改成 `0.0001` 后画面立刻出现了，这是为什么？
+2. 渲染出来的 `hdrfilm` 浮点图，是线性物理光强还是经过 Gamma 压缩的 sRGB？
+3. 如果你想在仿真里验证“把光圈从 F2.0 缩小到 F4.0，圆锥顶部是不是变清楚了”，应该用 `perspective` 还是 `thinlens`？
 
 <details>
 <summary>点击查看参考答案</summary>
 
-1. 默认 `fov_axis = "x"`，因此是**水平视场角（HFOV）**。
-2. 如果 `near_clip` 设得比相机到硅胶底面的距离还大（例如 `near_clip = 0.02` m 而底面在 `0.01` m 处），底面会被近裁剪面直接截断不参与渲染。
-3. OpenCV 的 $[R \mid t]$ 是**世界 → 相机**（$T_{c\leftarrow w}$）；Mitsuba 的 `to_world` 是**相机 → 世界**（$T_{w\leftarrow c}$），两者互逆且还需处理局部坐标轴方向差异。
-4. 应该用 `thinlens`，并设置对应的 `aperture_radius` 与 `focus_distance`。
+1. 因为原来 `near_clip = 0.02 m`（20 mm）比硅胶底面的距离（8 mm）还大，近裁剪面把硅胶底面直接切掉了。
+2. 是**线性物理光强**（适合直接做定量计算和差值对比；存成 PNG 给肉眼看时才需要转 sRGB）。
+3. 必须用 **`thinlens`**，因为 `perspective` 是理想针孔，永远无限清晰，没有光圈和景深概念。
 
 </details>
-
-## 参考资料
-
-- [Mitsuba 3 Documentation: Sensors (`perspective` & `thinlens`)](https://mitsuba.readthedocs.io/en/stable/src/generated/plugins_sensors.html) —— Mitsuba 3 相机插件官方参数规范。
-- [Blender Manual: Camera Settings](https://docs.blender.org/manual/en/latest/render/cameras.html) —— Blender 相机焦距、传感器尺寸与裁剪面说明。
